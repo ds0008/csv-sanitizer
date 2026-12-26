@@ -35,3 +35,28 @@ This limits what reaches downstream code. The CSV parser still allocates
 the current record and enforces its own field size limit.
 
 Both options accept nonnegative integers and default to `None` (no added limit).
+
+## Preparing data cells
+
+```python
+rows = validate_rows(
+    stream, Summary(), skip_empty_rows=True,
+    normalizers={
+        "name": {"strip": True, "lowercase": True, "default": "Guest"},
+        "age": {"default": "0"},
+    },
+    types={"age": int},
+)
+```
+
+Use `strip_cells=True` to trim every data cell. Headers keep their exact
+spelling. Each configured column must exist. After checking input length,
+the validator trims where requested, substitutes a string default for an
+empty string, then applies lowercase. For example, a blank name above
+becomes `"guest"`. Rules see these strings before type conversion.
+
+`skip_empty_rows=True` skips records containing only whitespace or empty
+fields before applying defaults. Skipped records count toward `max_rows`
+but stay out of summary totals. Oversized fields still trigger errors.
+Diagnostics keep the original physical line numbers. All options are off
+by default.

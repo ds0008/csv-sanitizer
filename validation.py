@@ -38,10 +38,25 @@ def _coerce(value, kind):
     return kind(value)
 
 
+def _normalizers(schema):
+    result = {}
+    for column, options in schema.items():
+        if not isinstance(options, dict) or options.keys() - {"strip", "lowercase", "default"}:
+            raise ValueError(f"invalid normalizer for {column!r}")
+        for flag in ("strip", "lowercase"):
+            if not isinstance(options.get(flag, False), bool):
+                raise ValueError(f"{column!r}: {flag} must be a boolean")
+        if not isinstance(options.get("default", ""), str):
+            raise ValueError(f"{column!r}: default must be a string")
+        result[column] = options.copy()
+    return result
+
+
 def validate_rows(stream, summary, *, required=(), rules=None, max_errors=100, on_error=None,
                   types=None, strict_header_order=False,
                   ignore_header_case=False, strict_duplicates=False,
-                  max_rows=None, max_cell_length=None):
+                  max_rows=None, max_cell_length=None,
+                  strip_cells=False, skip_empty_rows=False, normalizers=None):
     """Yield valid dicts from a text stream opened with newline="".
 
     Pass a fresh Summary and read it after iteration. Each rule takes a cell
@@ -52,7 +67,7 @@ def validate_rows(stream, summary, *, required=(), rules=None, max_errors=100, o
     With strict_header_order, declare all columns in required in order.
     ignore_header_case uses Unicode case folding for duplicate detection only.
     strict_duplicates raises ValueError after reporting all duplicate headers.
-    Rules receive raw strings before coercion. Blank typed cells become None.
+    Rules receive optionally normalized strings before coercion. Blank typed cells become None.
     max_rows caps data records read, including invalid ones. max_cell_length
     limits decoded characters per field, including headers, after CSV parsing.
     For binary files pass decode_utf8(file) as the stream.
@@ -62,11 +77,14 @@ def validate_rows(stream, summary, *, required=(), rules=None, max_errors=100, o
     for name, limit in (("max_rows", max_rows), ("max_cell_length", max_cell_length)):
         if limit is not None and (type(limit) is not int or limit < 0):
             raise ValueError(f"{name} must be a nonnegative integer or None")
+    if not isinstance(strip_cells, bool) or not isinstance(skip_empty_rows, bool):
+        raise ValueError("strip_cells and skip_empty_rows must be booleans")
+    normalizers = _normalizers({} if normalizers is None else dict(normalizers))
     rules = dict(rules or {})
     types = dict(types or {})
     if any(kind not in (str, int, float, bool) for kind in types.values()):
         raise ValueError("Supported types are str, int, float and bool")
-    columns = list(dict.fromkeys([*required, *rules, *types]))
+    columns = list(dict.fromkeys([*required, *rules, *types, *normalizers]))
     expected = set(columns)
     lines = iter(stream)
     first = next(lines, None)
@@ -153,6 +171,12 @@ def validate_rows(stream, summary, *, required=(), rules=None, max_errors=100, o
             report(line, None, str(exc))
             return  # A malformed quote can consume subsequent physical lines.
 
+        # Skipped records still consume the input budget. Never hide oversized fields.
+        if skip_empty_rows and all(
+            (max_cell_length is None or len(cell) <= max_cell_length) and not cell.strip()
+            for cell in cells
+        ):
+            continue
         summary.total_rows += 1
         if len(cells) != len(header):
             summary.invalid_rows += 1
@@ -161,7 +185,16 @@ def validate_rows(stream, summary, *, required=(), rules=None, max_errors=100, o
         if oversized(cells, line, header):
             summary.invalid_rows += 1
             continue
+        if strip_cells:
+            cells = [cell.strip() for cell in cells]
         row = dict(zip(header, cells))
+        for column, options in normalizers.items():
+            value = row[column]
+            if options.get("strip") and not strip_cells:
+                value = value.strip()
+            if not value:
+                value = options.get("default", "")
+            row[column] = value.lower() if options.get("lowercase") else value
         valid = True
         for column, check in rules.items():
             reason = check(row[column])

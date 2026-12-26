@@ -123,3 +123,58 @@ class ValidationTests(unittest.TestCase):
         self.assertEqual(list(validate_rows(StringIO("a,b\n1,2\n"), summary, rules=rules)), [])
         self.assertEqual(summary.invalid_rows, 1)
         self.assertEqual(len(summary.errors), 2)
+
+    def test_normalization_before_rules_and_types(self):
+        schema = {"name": {"strip": True, "lowercase": True, "default": "Guest"},
+                  "age": {"default": "0"}}
+        seen = []
+        stream = StringIO("name,age,note\n ÉVA ,3, a \n  ,, b \n")
+        rows = list(validate_rows(stream, Summary(), normalizers=schema,
+                                  rules={"name": seen.append}, types={"age": int}))
+        self.assertEqual(seen, ["éva", "guest"])
+        self.assertEqual(rows, [dict(name="éva", age=3, note=" a "),
+                                dict(name="guest", age=0, note=" b ")])
+
+    def test_skip_preserves_physical_line_numbers(self):
+        stream = StringIO('a,b\n\n , \n" x\ny ", 1 \nz,bad\n\n')
+        summary = Summary()
+        rows = list(validate_rows(stream, summary, strip_cells=True, skip_empty_rows=True,
+                                  types={"b": int}))
+        self.assertEqual(rows, [{"a": "x\ny", "b": 1}])
+        self.assertEqual(summary.errors[0]["row"], 6)
+        self.assertEqual((summary.total_rows, summary.invalid_rows), (2, 1))
+
+    def test_skipped_rows_consume_limit_and_do_not_receive_defaults(self):
+        stream = StringIO("a\n\nnext\n")
+        summary = Summary()
+        rows = validate_rows(stream, summary, skip_empty_rows=True, max_rows=1,
+                             normalizers={"a": {"default": "x"}})
+        self.assertEqual(list(rows), [])
+        self.assertEqual(summary.total_rows, 0)
+        self.assertEqual(stream.readline(), "next\n")
+
+    def test_limits_before_normalization(self):
+        summary = Summary()
+        rows = validate_rows(StringIO("a\n   \n x \n"), summary, strip_cells=True,
+                             skip_empty_rows=True, max_cell_length=2)
+        self.assertEqual(list(rows), [])
+        self.assertEqual(summary.invalid_rows, 2)
+
+    def test_defaults_preserve_spaces_and_blank_line_error(self):
+        summary = Summary()
+        rows = list(validate_rows(StringIO(" a \n X \n\n"), summary))
+        self.assertEqual(rows, [{" a ": " X "}])
+        self.assertEqual(summary.errors[0]["row"], 3)
+
+    def test_bad_normalizers_fail_before_reading(self):
+        for options in (None, {"trim": True}, {"strip": 1}, {"default": 0}):
+            stream = StringIO("a\nx\n")
+            with self.assertRaises(ValueError):
+                list(validate_rows(stream, Summary(), normalizers={"a": options}))
+            self.assertEqual(stream.tell(), 0)
+
+    def test_normalized_column_requires_header(self):
+        summary = Summary()
+        rows = validate_rows(StringIO("a\nx\n"), summary, normalizers={"b": {"default": "y"}})
+        self.assertEqual(list(rows), [])
+        self.assertEqual(summary.errors, [{"row": 1, "column": "b", "reason": "missing header"}])
